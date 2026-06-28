@@ -2,337 +2,539 @@
 
 import {
     createContext,
+    useCallback,
     useContext,
     useEffect,
+    useMemo,
     useState,
+    type ReactNode,
 } from "react";
 
-import type { User } from "@supabase/supabase-js";
+import { authService } from "@/lib/auth/auth-service";
 
-import { supabase } from "@/lib/supabase/client";
+import { logger } from "@/lib/logger";
 
-type Profile = {
-    id: string;
-    email: string;
-    full_name: string | null;
-    student_id: string | null;
-    phone: string | null;
-    nationality: string | null;
-    program: string | null;
-    faculty: string | null;
-    academic_year: string | null;
-    avatar_url: string | null;
-    bio: string | null;
-    status: string;
-};
+import type {
+    AppSession,
+    AppUser,
+} from "@/lib/auth/models";
 
-type AuthContextType = {
-    user: User | null;
+import type {
+    Profile,
+} from "@/lib/profile/models";
+
+import type {
+    Role,
+} from "@/lib/roles/models";
+
+import type {
+    Permission,
+} from "@/lib/permissions/models";
+
+/**
+ * Authentication lifecycle.
+ */
+export type AuthStatus =
+    | "loading"
+    | "authenticated"
+    | "unauthenticated";
+
+/**
+ * Internal immutable authentication state.
+ *
+ * This state is owned exclusively by the provider.
+ * Consumers receive a flattened API through AuthContext.
+ */
+interface AuthState {
+    status: AuthStatus;
+
+    session: AppSession | null;
+
+    user: AppUser | null;
+
     profile: Profile | null;
 
-    roles: string[];
-    permissions: string[];
+    roles: Role[];
 
-    isAdmin: boolean;
-    isCommittee: boolean;
-    isSuperAdmin: boolean;
+    permissions: Permission[];
+}
+
+export interface AuthContextValue {
+    session: AppSession | null;
+
+    user: AppUser | null;
+
+    profile: Profile | null;
+
+    roles: Role[];
+
+    permissions: Permission[];
+
+    authenticated: boolean;
 
     loading: boolean;
 
-    refreshProfile: () => Promise<void>;
+    refreshProfile(): Promise<void>;
+
+    refreshAuthorization(): Promise<void>;
+
+    signOut(): Promise<void>;
+}
+
+const initialState: AuthState = {
+    status: "loading",
+
+    session: null,
+
+    user: null,
+
+    profile: null,
+
+    roles: [],
+
+    permissions: [],
 };
 
 const AuthContext =
-    createContext<AuthContextType>({
-        user: null,
-        profile: null,
+    createContext<AuthContextValue | null>(
+        null
+    );
 
-        roles: [],
-        permissions: [],
-
-        isAdmin: false,
-        isCommittee: false,
-        isSuperAdmin: false,
-
-        loading: true,
-
-        refreshProfile:
-            async () => {},
-    });
+interface Props {
+    children: ReactNode;
+}
 
 export function AuthProvider({
                                  children,
-                             }: {
-    children: React.ReactNode;
-}) {
-    const [user, setUser] =
-        useState<User | null>(null);
-
-    const [profile, setProfile] =
-        useState<Profile | null>(null);
-
-    const [roles, setRoles] =
-        useState<string[]>([]);
-
-    const [
-        permissions,
-        setPermissions,
-    ] = useState<string[]>([]);
-
-    const [loading, setLoading] =
-        useState(true);
-
-    async function loadProfile(
-        userId: string
-    ) {
-        const {
-            data,
-            error,
-        } = await supabase
-            .from("profiles")
-            .select("*")
-            .eq("id", userId)
-            .single();
-
-        if (error) {
-            setProfile(null);
-            return;
-        }
-
-        setProfile(
-            data as Profile
+                             }: Props) {
+    const [state, setState] =
+        useState<AuthState>(
+            initialState
         );
-    }
 
-    async function loadRoles(
-        userId: string
-    ) {
-        const {
-            data,
-        } = await supabase
-            .from("member_roles")
-            .select(`
-                role:roles (
-                    name
-                )
-            `)
-            .eq(
-                "profile_id",
-                userId
-            );
+    /**
+     * Clears all authentication and authorization state.
+     */
+    const clearAuthState =
+        useCallback(() => {
+            setState({
+                status:
+                    "unauthenticated",
 
-        const roleNames =
-            data
-                ?.map(
-                    (item: any) =>
-                        item.role?.name
-                )
-                .filter(Boolean) ?? [];
+                session:
+                    null,
 
-        setRoles(roleNames);
-    }
+                user: null,
 
-    async function loadPermissions(
-        userId: string
-    ) {
-        const {
-            data: memberRoles,
-        } = await supabase
-            .from("member_roles")
-            .select("role_id")
-            .eq(
-                "profile_id",
-                userId
-            );
+                profile:
+                    null,
 
-        if (
-            !memberRoles ||
-            memberRoles.length === 0
-        ) {
-            setPermissions([]);
-            return;
-        }
+                roles: [],
 
-        const roleIds =
-            memberRoles.map(
-                (r) => r.role_id
-            );
+                permissions: [],
+            });
+        }, []);
 
-        const {
-            data: rolePermissions,
-        } = await supabase
-            .from("role_permissions")
-            .select(
-                "permission_id"
-            )
-            .in(
-                "role_id",
-                roleIds
-            );
+    /**
+     * Applies an authenticated state.
+     *
+     * Authorization data is intentionally passed in so
+     * the provider performs only a single state update.
+     *
+     * Once AuthorizationService is introduced, this
+     * function will remain unchanged.
+     */
+    const applyAuthenticatedState =
+        useCallback(
+            (
+                session: AppSession,
+                user: AppUser,
+                authorization: {
+                    profile: Profile | null;
+                    roles: Role[];
+                    permissions: Permission[];
+                }
+            ) => {
+                setState({
+                    status:
+                        "authenticated",
 
-        if (
-            !rolePermissions ||
-            rolePermissions.length === 0
-        ) {
-            setPermissions([]);
-            return;
-        }
+                    session,
 
-        const permissionIds =
-            rolePermissions.map(
-                (p) =>
-                    p.permission_id
-            );
+                    user,
 
-        const {
-            data: permissionRows,
-        } = await supabase
-            .from("permissions")
-            .select("key")
-            .in(
-                "id",
-                permissionIds
-            );
+                    profile:
+                    authorization.profile,
 
-        setPermissions(
-            permissionRows?.map(
-                (p) => p.key
-            ) ?? []
+                    roles:
+                    authorization.roles,
+
+                    permissions:
+                    authorization.permissions,
+                });
+            },
+            []
         );
-    }
+    /**
+     * Loads the current authorization information.
+     *
+     * TODO:
+     * Replace the implementation with:
+     *
+     * authorizationService.getAuthorization(userId)
+     *
+     * once the authorization layer is introduced.
+     */
+    const loadAuthorization =
+        useCallback(
+            async (
+                userId: string
+            ): Promise<{
+                profile: Profile | null;
+                roles: Role[];
+                permissions: Permission[];
+            }> => {
+                const profileResult =
+                    await profileService.getProfile(
+                        userId
+                    );
 
-    async function refreshProfile() {
-        const {
-            data: { user },
-        } =
-            await supabase.auth.getUser();
+                const rolesResult =
+                    await roleService.getUserRoles(
+                        userId
+                    );
 
-        if (!user) {
-            return;
-        }
+                const roles =
+                    rolesResult.success
+                        ? rolesResult.data.map(
+                            (
+                                item
+                            ) =>
+                                item.role
+                        )
+                        : [];
 
-        await Promise.all([
-            loadProfile(user.id),
-            loadRoles(user.id),
-            loadPermissions(
-                user.id
-            ),
-        ]);
-    }
+                /**
+                 * Temporary implementation.
+                 *
+                 * Permissions will be loaded through
+                 * AuthorizationService in a future
+                 * infrastructure refactor.
+                 */
+                const permissions: Permission[] =
+                    [];
 
+                return {
+                    profile:
+                        profileResult.success
+                            ? profileResult.data
+                            : null,
+
+                    roles,
+
+                    permissions,
+                };
+            },
+            []
+        );
+
+    /**
+     * Synchronizes the authenticated user.
+     *
+     * This is the single place responsible for
+     * constructing authenticated state.
+     */
+    const synchronize =
+        useCallback(
+            async (
+                session: AppSession
+            ) => {
+                const userResult =
+                    await authService.getCurrentUser();
+
+                if (
+                    !userResult.success ||
+                    !userResult.data
+                ) {
+                    clearAuthState();
+                    return;
+                }
+
+                const user =
+                    userResult.data;
+
+                const authorization =
+                    await loadAuthorization(
+                        user.id
+                    );
+
+                applyAuthenticatedState(
+                    session,
+                    user,
+                    authorization
+                );
+            },
+            [
+                clearAuthState,
+                loadAuthorization,
+                applyAuthenticatedState,
+            ]
+        );
+
+    /**
+     * Refreshes the current profile.
+     */
+    const refreshProfile =
+        useCallback(
+            async () => {
+                if (
+                    !state.user
+                ) {
+                    return;
+                }
+
+                const result =
+                    await profileService.getProfile(
+                        state.user.id
+                    );
+
+                if (
+                    !result.success
+                ) {
+                    return;
+                }
+
+                setState(
+                    (
+                        previous
+                    ) => ({
+                        ...previous,
+
+                        profile:
+                        result.data,
+                    })
+                );
+            },
+            [state.user]
+        );
+
+    /**
+     * Refreshes authorization data.
+     */
+    const refreshAuthorization =
+        useCallback(
+            async () => {
+                if (
+                    !state.user
+                ) {
+                    return;
+                }
+
+                const authorization =
+                    await loadAuthorization(
+                        state.user.id
+                    );
+
+                setState(
+                    (
+                        previous
+                    ) => ({
+                        ...previous,
+
+                        profile:
+                        authorization.profile,
+
+                        roles:
+                        authorization.roles,
+
+                        permissions:
+                        authorization.permissions,
+                    })
+                );
+            },
+            [
+                state.user,
+                loadAuthorization,
+            ]
+        );
+
+    /**
+     * Signs the current user out.
+     */
+    const signOut =
+        useCallback(
+            async () => {
+                const result =
+                    await authService.signOut();
+
+                if (
+                    !result.success
+                ) {
+                    logger.error(
+                        "Failed to sign out.",
+                        {
+                            operation:
+                                "signOut",
+                            error:
+                            result.error,
+                        }
+                    );
+
+                    return;
+                }
+
+                clearAuthState();
+            },
+            [
+                clearAuthState,
+            ]
+        );
     useEffect(() => {
+        let cancelled = false;
+
         async function initialize() {
-            const {
-                data: { user },
-            } =
-                await supabase.auth.getUser();
+            try {
+                const sessionResult =
+                    await authService.getSession();
 
-            setUser(user);
+                if (cancelled) {
+                    return;
+                }
 
-            if (user) {
-                await Promise.all([
-                    loadProfile(
-                        user.id
-                    ),
-                    loadRoles(
-                        user.id
-                    ),
-                    loadPermissions(
-                        user.id
-                    ),
-                ]);
+                if (
+                    !sessionResult.success ||
+                    !sessionResult.data
+                ) {
+                    clearAuthState();
+                    return;
+                }
+
+                await synchronize(
+                    sessionResult.data
+                );
+            } catch (error) {
+                logger.error(
+                    "Failed to initialize authentication.",
+                    {
+                        operation:
+                            "initialize",
+                        error,
+                    }
+                );
+
+                if (!cancelled) {
+                    clearAuthState();
+                }
             }
-
-            setLoading(false);
         }
 
         initialize();
 
         const {
             data: { subscription },
-        } = supabase.auth.onAuthStateChange(
-            async (
-                _event,
-                session
-            ) => {
-                const currentUser =
-                    session?.user ??
-                    null;
+        } =
+            authService.onAuthStateChange(
+                async (
+                    _event,
+                    session
+                ) => {
+                    if (cancelled) {
+                        return;
+                    }
 
-                setUser(
-                    currentUser
-                );
+                    try {
+                        if (!session) {
+                            clearAuthState();
+                            return;
+                        }
 
-                if (
-                    currentUser
-                ) {
-                    await Promise.all([
-                        loadProfile(
-                            currentUser.id
-                        ),
-                        loadRoles(
-                            currentUser.id
-                        ),
-                        loadPermissions(
-                            currentUser.id
-                        ),
-                    ]);
-                } else {
-                    setProfile(
-                        null
-                    );
-                    setRoles([]);
-                    setPermissions(
-                        []
-                    );
+                        await synchronize(
+                            session
+                        );
+                    } catch (error) {
+                        logger.error(
+                            "Failed to synchronize authentication state.",
+                            {
+                                operation:
+                                    "onAuthStateChange",
+                                error,
+                            }
+                        );
+
+                        if (!cancelled) {
+                            clearAuthState();
+                        }
+                    }
                 }
-            }
-        );
+            );
 
         return () => {
+            cancelled = true;
             subscription.unsubscribe();
         };
-    }, []);
+    }, [
+        clearAuthState,
+        synchronize,
+    ]);
 
-    const isSuperAdmin =
-        roles.includes(
-            "super_admin"
-        );
+    const value =
+        useMemo<AuthContextValue>(
+            () => ({
+                session:
+                state.session,
 
-    const isAdmin =
-        isSuperAdmin ||
-        roles.includes("admin");
+                user:
+                state.user,
 
-    const isCommittee =
-        roles.includes(
-            "committee_member"
+                profile:
+                state.profile,
+
+                roles:
+                state.roles,
+
+                permissions:
+                state.permissions,
+
+                authenticated:
+                    state.status ===
+                    "authenticated",
+
+                loading:
+                    state.status ===
+                    "loading",
+
+                refreshProfile,
+
+                refreshAuthorization,
+
+                signOut,
+            }),
+            [
+                state,
+                refreshProfile,
+                refreshAuthorization,
+                signOut,
+            ]
         );
 
     return (
         <AuthContext.Provider
-            value={{
-                user,
-                profile,
-
-                roles,
-                permissions,
-
-                isAdmin,
-                isCommittee,
-                isSuperAdmin,
-
-                loading,
-
-                refreshProfile,
-            }}
+            value={value}
         >
             {children}
         </AuthContext.Provider>
     );
 }
 
-export function useAuth() {
-    return useContext(
-        AuthContext
-    );
+export function useAuth(): AuthContextValue {
+    const context =
+        useContext(AuthContext);
+
+    if (!context) {
+        throw new Error(
+            "useAuth must be used within AuthProvider."
+        );
+    }
+
+    return context;
 }

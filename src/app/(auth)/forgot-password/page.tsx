@@ -1,9 +1,11 @@
 "use client";
 
 import { useState } from "react";
+
 import { z } from "zod";
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
+
 import { toast } from "sonner";
 
 import { supabase } from "@/lib/supabase/client";
@@ -23,9 +25,8 @@ import {
 const forgotPasswordSchema = z.object({
     email: z
         .string()
-        .email(
-            "Please enter a valid email address"
-        ),
+        .trim()
+        .email("Please enter a valid email address"),
 });
 
 type ForgotPasswordFormValues =
@@ -41,38 +42,50 @@ export default function ForgotPasswordPage() {
         formState: { errors },
     } = useForm<ForgotPasswordFormValues>({
         resolver: zodResolver(
-            forgotPasswordSchema as any
+            forgotPasswordSchema
         ),
     });
 
     async function onSubmit(
         data: ForgotPasswordFormValues
     ) {
+        if (loading) return;
+
         try {
             setLoading(true);
+
+            const redirectTo =
+                `${process.env.NEXT_PUBLIC_SITE_URL}/reset-password`;
 
             const { error } =
                 await supabase.auth.resetPasswordForEmail(
                     data.email,
                     {
-                        redirectTo:
-                            `${window.location.origin}/reset-password`,
+                        redirectTo,
                     }
                 );
 
             if (error) {
-                toast.error(
-                    error.message
+                console.error(
+                    "Password reset error:",
+                    error
                 );
+
+                toast.error(
+                    "Unable to send the password reset email. Please try again."
+                );
+
                 return;
             }
 
             toast.success(
-                "Password reset email sent"
+                "If an account exists for this email address, we've sent a password reset link."
             );
-        } catch {
+        } catch (error) {
+            console.error(error);
+
             toast.error(
-                "Something went wrong"
+                "Something went wrong. Please try again."
             );
         } finally {
             setLoading(false);
@@ -88,9 +101,7 @@ export default function ForgotPasswordPage() {
                     </CardTitle>
 
                     <CardDescription>
-                        Enter your email and we
-                        will send you a password
-                        reset link.
+                        Enter your email address and we'll send you instructions to reset your password.
                     </CardDescription>
                 </CardHeader>
 
@@ -100,6 +111,7 @@ export default function ForgotPasswordPage() {
                             onSubmit
                         )}
                         className="space-y-5"
+                        noValidate
                     >
                         <div className="space-y-2">
                             <Label htmlFor="email">
@@ -110,13 +122,26 @@ export default function ForgotPasswordPage() {
                                 id="email"
                                 type="email"
                                 placeholder="you@example.com"
+                                autoComplete="email"
+                                disabled={loading}
+                                aria-invalid={
+                                    !!errors.email
+                                }
+                                aria-describedby={
+                                    errors.email
+                                        ? "email-error"
+                                        : undefined
+                                }
                                 {...register(
                                     "email"
                                 )}
                             />
 
                             {errors.email && (
-                                <p className="text-sm text-destructive">
+                                <p
+                                    id="email-error"
+                                    className="text-sm text-destructive"
+                                >
                                     {
                                         errors
                                             .email
@@ -129,9 +154,7 @@ export default function ForgotPasswordPage() {
                         <Button
                             type="submit"
                             className="w-full"
-                            disabled={
-                                loading
-                            }
+                            disabled={loading}
                         >
                             {loading
                                 ? "Sending..."
